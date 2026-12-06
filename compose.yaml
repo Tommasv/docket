@@ -1,0 +1,85 @@
+name: docket
+
+x-docket: &docket
+    build:
+        context: .
+        target: runtime
+    image: docket:local
+    environment:
+        DATABASE_URL: postgres://docket:docket@db:5432/docket
+
+services:
+    db:
+        image: postgres:${DOCKET_POSTGRES:-17}-alpine
+        environment:
+            PGDATA: /var/lib/postgresql/data
+            POSTGRES_USER: docket
+            POSTGRES_PASSWORD: docket
+            POSTGRES_DB: docket
+        volumes:
+            - database:/var/lib/postgresql/data
+        ports:
+            - '127.0.0.1:${DOCKET_DB_PORT:-54329}:5432'
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -U docket -d docket']
+            interval: 3s
+            timeout: 3s
+            retries: 30
+        restart: unless-stopped
+
+    migrate:
+        <<: *docket
+        command: ['docket', 'migrate']
+        healthcheck:
+            disable: true
+        depends_on:
+            db:
+                condition: service_healthy
+
+    worker:
+        <<: *docket
+        command: ['node', '/opt/docket/dist/examples/demo/worker.js']
+        stop_grace_period: 40s
+        healthcheck:
+            disable: true
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+        restart: unless-stopped
+
+    dashboard:
+        <<: *docket
+        environment:
+            DATABASE_URL: postgres://docket:docket@db:5432/docket
+            DOCKET_DASHBOARD_USER: ${DOCKET_DASHBOARD_USER:-}
+            DOCKET_DASHBOARD_PASSWORD: ${DOCKET_DASHBOARD_PASSWORD:-}
+            DOCKET_DASHBOARD_READ_ONLY: ${DOCKET_DASHBOARD_READ_ONLY:-0}
+            DOCKET_ALLOWED_HOSTS: ${DOCKET_ALLOWED_HOSTS:-}
+        ports:
+            - '127.0.0.1:${DOCKET_DASHBOARD_PORT:-4600}:4600'
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+        restart: unless-stopped
+
+    dev:
+        profiles: [dev]
+        build:
+            context: .
+            target: dev
+        working_dir: /app
+        environment:
+            DATABASE_URL: postgres://docket:docket@db:5432/docket
+            DOCKET_API_URL: http://dashboard:4600
+        volumes:
+            - .:/app
+            - /app/node_modules
+        command: ['npm', 'run', 'check']
+        ports:
+            - '127.0.0.1:${DOCKET_UI_DEV_PORT:-5173}:5173'
+        depends_on:
+            db:
+                condition: service_healthy
+
+volumes:
+    database:
