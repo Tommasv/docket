@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- README with screenshots of the dashboard in light and dark mode, an animation of a retried job, a comparison with
+  pg-boss, Graphile Worker, BullMQ and River, and the project status.
+- Reference sections moved from the README to `docs/`.
+
 ## 0.1.0 – 2026-12-06
 
 First release.

@@ -1,22 +1,74 @@
 # Docket
 
-A background job queue that needs nothing but PostgreSQL. No Redis, no RabbitMQ, no extension.
+A background job queue for Node that needs nothing but the PostgreSQL you already run: no Redis, no RabbitMQ, no
+extension, with a dashboard and a SQL protocol for other languages.
 
-You already run PostgreSQL, so Docket keeps your jobs there, next to your data:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img alt="The Docket dashboard: job counts per queue and state for an example shop, and the jobs finished in the last hour" src="docs/images/overview-light.png">
+</picture>
 
-- **One database, one transaction**: enqueue a job in the same transaction as your own writes, so it exists only if
-  the transaction commits. No lost or phantom jobs between two systems.
-- **Retries that make sense**: exponential backoff with jitter, dead jobs with the full error history and stack
-  traces, `PermanentError` for failures that retrying will not fix.
-- **Cron schedules** with time zones that create exactly one job per tick, however many workers run.
-- **Safe under failure**: jobs of a crashed worker are rescued after their lease, a deploy (`SIGTERM`) lets running
-  jobs finish or hands them back, and a late answer from a worker that lost its lease is ignored.
-- **SQL protocol**: enqueueing, claiming, completing and failing jobs are plain SQL functions, so a producer or worker
-  in PHP, Python or anything else can share the queue without a client library.
-- **Dashboard included**: queues, jobs, failed attempts, schedules and workers; retry, cancel, run now and delete.
+Enqueue a job in the same transaction as your own write, so it exists only if the order does, and process it in a
+worker:
 
-Jobs are claimed with `FOR UPDATE SKIP LOCKED`, and workers wake up immediately through `LISTEN/NOTIFY` with polling
-as a fallback. The TypeScript library for Node 24 has typed task payloads.
+```ts
+import { Docket } from 'docket'
+
+type Tasks = {
+    'send-order-confirmation': {
+        orderId: number
+    }
+}
+
+const docket = new Docket<Tasks>({
+    connectionString: process.env.DATABASE_URL,
+})
+
+await docket.migrate()
+
+await docket.transaction(async (client) => {
+    const { rows } = await client.query<{ id: number }>(
+        'INSERT INTO orders (email, total) VALUES ($1, $2) RETURNING id',
+        ['jane@example.test', 42],
+    )
+
+    await docket.enqueue('send-order-confirmation', {
+        orderId: rows[0].id,
+    }, {
+        client,
+        queue: 'emails',
+    })
+})
+
+const worker = docket.worker({
+    queues: ['emails'],
+    tasks: {
+        'send-order-confirmation': async ({ orderId }, { signal }) => {
+            await mailer.sendOrderConfirmation(orderId, {
+                signal,
+            })
+        },
+    },
+})
+
+await worker.start()
+```
+
+Try it with the dashboard, a demo worker and PostgreSQL in Docker:
+
+```bash
+git clone https://github.com/Tommasv/docket.git && cd docket && docker compose up --build
+```
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Features](#features)
+- [Compared with other queues](#compared-with-other-queues)
+- [Project status](#project-status)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Related tools](#related-tools)
 
 ## Quick start
 
@@ -27,6 +79,8 @@ docker compose up --build
 ```
 
 This starts PostgreSQL, runs the migrations, starts a demo worker and the dashboard at <http://localhost:4600>.
+It needs Docker with Compose and the free ports 4600 and 54329 on `127.0.0.1`
+([both can be changed](docs/configuration.md)).
 
 Enqueue some jobs with the command line in another terminal:
 
@@ -45,7 +99,30 @@ every five minutes.
 The demo worker lives in [examples/demo/worker.ts](examples/demo/worker.ts). `docker compose down -v` removes
 everything again.
 
+A job that fails, waits for its backoff and succeeds on the second attempt:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/demo-dark.gif">
+  <img alt="A new generate-invoice job appears in the job list, runs, fails with a timeout, is retried after a two-second backoff and completes; its detail shows the failed attempt and stack trace" src="docs/images/demo-light.gif">
+</picture>
+
 ## Features
+
+You already run PostgreSQL, so Docket keeps your jobs there, next to your data:
+
+- **One database, one transaction**: enqueue a job in the same transaction as your own writes, so it exists only if
+  the transaction commits. No lost or phantom jobs between two systems.
+- **Retries that make sense**: exponential backoff with jitter, dead jobs with the full error history and stack
+  traces, `PermanentError` for failures that retrying will not fix.
+- **Cron schedules** with time zones that create exactly one job per tick, however many workers run.
+- **Safe under failure**: jobs of a crashed worker are rescued after their lease, a deploy (`SIGTERM`) lets running
+  jobs finish or hands them back, and a late answer from a worker that lost its lease is ignored.
+- **SQL protocol**: enqueueing, claiming, completing and failing jobs are plain SQL functions, so a producer or worker
+  in PHP, Python or anything else can share the queue without a client library.
+- **Dashboard included**: queues, jobs, failed attempts, schedules and workers; retry, cancel, run now and delete.
+
+Jobs are claimed with `FOR UPDATE SKIP LOCKED`, and workers wake up immediately through `LISTEN/NOTIFY` with polling
+as a fallback. The TypeScript library for Node 24 has typed task payloads.
 
 | Area | What you get |
 |---|---|
@@ -59,349 +136,133 @@ everything again.
 | Dashboard | Counts per queue and state, throughput of the last hour, a filterable job list, job details with every failed attempt and its stack trace, schedules and running workers; retry one or all matching jobs, cancel, run now, delete; read-only mode; light and dark mode on desktop, tablet and phone |
 | Command line | `docket migrate`, `docket dashboard`, `docket enqueue`, `docket stats` |
 
-### Using the library
+### Failed jobs keep their history
 
-Install the package from the release (it needs Node 24 and brings the library, the `docket` command and the
-dashboard):
+Every failed attempt is stored with its message, the worker that ran it and the stack trace. Retry a dead job, or all
+dead jobs that match a filter, from the dashboard.
 
-```bash
-npm install https://github.com/Tommasv/docket/releases/download/v0.1.0/docket-0.1.0.tgz
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/failed-job-dark.png">
+  <img alt="Detail of a dead generate-invoice job: four failed attempts, each with the error message and an expandable stack trace" src="docs/images/failed-job-light.png">
+</picture>
 
-```ts
-import { Docket, PermanentError } from 'docket'
+### Job list
 
-type Tasks = {
-    'send-email': {
-        to: string
-        subject: string
-    }
-    'sync-stock': {
-        productId: number
-    }
-}
+Filter by queue, task, state, job id or unique key.
 
-const docket = new Docket<Tasks>({
-    connectionString: process.env.DATABASE_URL,
-})
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/jobs-dark.png">
+  <img alt="The job list filtered to the invoices queue, with scheduled, dead and completed jobs and the last error of each" src="docs/images/jobs-light.png">
+</picture>
 
-await docket.migrate()
+### Cron schedules
 
-await docket.enqueue('send-email', {
-    to: 'jane@example.test',
-    subject: 'Welcome',
-}, {
-    queue: 'emails',
-    delay: '10m',
-    priority: 5,
-    maxAttempts: 5,
-    uniqueKey: 'welcome:42',
-})
-```
+Schedules are registered by the worker that knows them and create one job per tick, whichever worker gets there
+first. Disable and enable them from the dashboard.
 
-Enqueue in the same transaction as your own writes, so the job exists only if the transaction commits:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/schedules-dark.png">
+  <img alt="Three cron schedules with their cron expression, task, queue, payload and next run" src="docs/images/schedules-light.png">
+</picture>
 
-```ts
-await docket.transaction(async (client) => {
-    await client.query('UPDATE products SET stock = stock - 1 WHERE id = $1', [7])
-    await docket.enqueue('sync-stock', {
-        productId: 7,
-    }, {
-        client,
-    })
-})
-```
+### Workers
 
-`client` accepts anything with a `query(text, values)` method that returns `{ rows }`, such as a `pg` client.
+Each running worker reports its queues, tasks and how many jobs it runs right now.
 
-#### Workers
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workers-dark.png">
+  <img alt="Three workers for emails, invoices and inventory with their queues, tasks and running jobs" src="docs/images/workers-light.png">
+</picture>
 
-```ts
-const worker = docket.worker({
-    queues: ['default', 'emails'],
-    concurrency: 10,
-    tasks: {
-        'send-email': async (payload, { job, signal }) => {
-            if (! payload.to.includes('@')) {
-                throw new PermanentError('Invalid address')
-            }
+### A worker in any language
 
-            await mailer.send(payload, {
-                signal,
-            })
-        },
-        'sync-stock': async (payload) => {
-            await stock.sync(payload.productId)
-        },
-    },
-    schedules: [
-        {
-            name: 'nightly-stock',
-            cron: '0 3 * * *',
-            timezone: 'Europe/London',
-            task: 'sync-stock',
-            payload: {
-                productId: 0,
-            },
-        },
-    ],
-})
-
-worker.on('job:failed', (job, error, state) => console.warn(job.id, error.message, state))
-
-process.once('SIGTERM', async () => {
-    await worker.stop()
-    await docket.close()
-})
-
-await worker.start()
-```
-
-- A handler that returns stores its return value as the job result.
-- A handler that throws fails the attempt. The job is retried after
-  `min(backoffMax, backoffBase * 2^(attempt - 1))` ±25 % jitter, until `maxAttempts` is reached; then it is **dead**.
-- `PermanentError` makes the job dead immediately.
-- When a job runs longer than its `timeout`, `signal` is aborted and the attempt fails. Pass `signal` to anything
-  that supports cancellation.
-- A worker claims only the tasks it has handlers for, so workers in different languages can share a queue.
-
-Delivery is **at least once**: when a worker dies in the middle of a job, the job runs again after its lease (its
-timeout) expires. Make handlers idempotent.
-
-| Worker option | Default | Meaning |
-|---|---|---|
-| `tasks` | – | Handlers by task name |
-| `queues` | `['default']` | Queues to take jobs from |
-| `concurrency` | `10` | Jobs running at the same time in this process |
-| `pollInterval` | `2s` | Fallback polling; `LISTEN/NOTIFY` wakes the worker sooner |
-| `listen` | `true` | Use `LISTEN/NOTIFY` |
-| `shutdownTimeout` | `30s` | How long `stop()` waits for running jobs before it releases them back to the queue |
-| `schedules` | `[]` | Cron schedules registered on start |
-| `scheduleInterval` | `5s` | How often due schedules are checked |
-| `maintenanceInterval` | `15s` | How often stuck jobs are rescued and old jobs deleted |
-| `retention` | `{ completed: '1d', failed: '14d' }` | Age of completed and dead/cancelled jobs to delete; `0` keeps them |
-
-Node runs handlers on one thread. For CPU-heavy jobs, run several worker processes rather than raising `concurrency`.
-
-| Enqueue option | Default | Meaning |
-|---|---|---|
-| `queue` | `default` | Queue name |
-| `delay` / `runAt` | now | Run later |
-| `priority` | `0` | Higher runs first |
-| `maxAttempts` | `10` | Attempts before the job is dead |
-| `backoffBase` / `backoffMax` | `5s` / `1h` | Retry backoff |
-| `timeout` | `5m` | Abort the attempt after this long |
-| `uniqueKey` | – | While a job with this key is waiting or running in the queue, enqueueing returns it instead of adding another |
-| `client` | pool | Run the insert on this client, e.g. inside your transaction |
-
-Durations are milliseconds or strings such as `500ms`, `30s`, `10m`, `2h`, `1d`.
-
-Other methods: `getJob(id)`, `retry(id, { resetAttempts })`, `cancel(id)`, `runNow(id)`, `deleteJob(id)`, `stats()`,
-`setNotifications(enabled)`.
-
-### SQL protocol
-
-Everything lives in one schema (`docket` by default; the `schema` option of the library or `DOCKET_SCHEMA` for the
-command line and the dashboard change it). The
-TypeScript library calls the same functions, so the SQL protocol is the real one, not an afterthought.
+The TypeScript library calls the same SQL functions that any other language can call:
 
 ```sql
--- add a job; every argument after the task is optional
-SELECT * FROM docket.enqueue('send-email', '{"to":"jane@example.test"}', queue => 'emails',
-    delay => '10 minutes', priority => 5, max_attempts => 5, unique_key => 'welcome:42');
-
--- claim up to 5 jobs for worker "php-1", only the tasks it knows
+SELECT * FROM docket.enqueue('send-email', '{"to":"jane@example.test"}', queue => 'emails');
 SELECT * FROM docket.claim('php-1', ARRAY['emails'], 5, ARRAY['send-email']);
-
--- report the outcome of attempt N (the claimed row's "attempts" value)
 SELECT docket.complete(123, 'php-1', 1, '{"messageId":"abc"}');
 SELECT docket.fail(123, 'php-1', 1, 'SMTP timeout');
-SELECT docket.fail(123, 'php-1', 1, 'Invalid address', permanent => true);
-
--- operations
-SELECT docket.retry(123);
-SELECT docket.cancel(123);
-SELECT docket.run_now(123);
-SELECT docket.rescue_expired();
 ```
 
-`complete` and `fail` only touch a job that is still running under the same worker and attempt, so a late answer
-from a worker whose lease already expired is ignored.
+See [the SQL protocol](docs/sql-protocol.md) for every function and a worker in PHP.
 
-A minimal PHP worker with PDO (an example, not part of the test suite):
+## Compared with other queues
 
-```php
-$pdo = new PDO('pgsql:host=localhost;port=54329;dbname=docket', 'docket', 'docket');
-$worker = 'php-' . gethostname() . '-' . getmypid();
+Docket is a young personal project. The other queues below are older and far more widely used; this table is meant
+to help you decide, not to sell Docket. Facts about the other projects come from their own
+documentation as of December 2026 (sources below the table); corrections are welcome.
 
-while (true) {
-    $claim = $pdo->prepare("SELECT id, task, payload, attempts FROM docket.claim(?, ARRAY['emails'], 1, ARRAY['send-email'])");
-    $claim->execute([$worker]);
-    $job = $claim->fetch(PDO::FETCH_ASSOC);
+| | Docket | [pg-boss](https://github.com/timgit/pg-boss) | [Graphile Worker](https://github.com/graphile/worker) | [BullMQ](https://github.com/taskforcesh/bullmq) | [River](https://github.com/riverqueue/river) |
+|---|---|---|---|---|---|
+| Storage | PostgreSQL 15+ | PostgreSQL 13+ | PostgreSQL 12+ | Redis 6.2+ (or Valkey, Dragonfly); PostgreSQL 13+ as an optional backend | PostgreSQL (SQLite experimental) |
+| PostgreSQL extension needed | No | No | No | Not mentioned | Not mentioned |
+| Library | Node 24 (TypeScript) | Node 22.12+ or Bun | Node 22.18+ | Node; SDKs for Python, Elixir, .NET, Go, Rust and PHP (producer only) | Go; also Java, JS/TS, Ruby, Rust, and Python (insert only) |
+| Enqueue in your own transaction | Yes | Yes (`db` option) | Yes (`add_job()` in your transaction) | Not documented | Yes (`InsertTx`) |
+| Enqueue from plain SQL | Yes, `docket.enqueue()` | Yes, `INSERT` into its job table | Yes, `graphile_worker.add_job()`, also from triggers | No | Yes, `INSERT` into `river_job` |
+| Process jobs from another language | Yes, documented SQL functions (`claim`, `complete`, `fail`) | HTTP proxy (`@pg-boss/proxy`); no documented SQL for fetching | No, tasks run in Node | Native SDKs | Official clients in several languages; no documented SQL for working jobs |
+| Cron schedules | Yes | Yes (cron and RRULE, catch-up of missed runs) | Yes (crontab, optional backfill) | Yes (cron or fixed interval) | Yes |
+| Retries | Exponential backoff with jitter | Exponential backoff with jitter (opt-in) | Exponential backoff | Fixed, exponential or custom backoff | Polynomial backoff with jitter |
+| After the last attempt | Dead job with every error and stack trace, retry from the dashboard | Dead-letter queues | Permanently failed job | Failed set | Discarded job (dead-letter queue in River Pro) |
+| Dashboard | Included (MIT) | Official `@pg-boss/dashboard` (MIT) | None official | Taskforce.sh (commercial) | River UI (MPL-2.0) |
+| Paid edition | No | Announced ("coming soon") | Worker Pro | BullMQ Pro | River Pro |
+| License | MIT | MIT | MIT | MIT | MPL-2.0 |
+| Latest release (checked 2026-12-09) | 0.1.0 | 12.41.0 | 0.18.1 | 6.7.13 | 0.51.2 |
 
-    if ($job === false) {
-        sleep(1);
+What Docket does not have, and the others offer in some form:
 
-        continue;
-    }
+- No rate limiting, job dependencies or workflows, batching, pub/sub, debouncing or throttling.
+- No job progress reports, metrics export or OpenTelemetry.
+- Missed cron ticks are not replayed (pg-boss and Graphile Worker can catch up).
+- The library is only for Node; other languages use the SQL protocol directly, without a client library.
+- Not on the npm registry: you install it from the GitHub release.
+- No track record: one maintainer, version 0.x, few users.
 
-    try {
-        $result = sendEmail(json_decode($job['payload'], true));
-        $pdo->prepare('SELECT docket.complete(?, ?, ?, ?)')
-            ->execute([$job['id'], $worker, $job['attempts'], json_encode($result)]);
-    } catch (Throwable $e) {
-        $pdo->prepare('SELECT docket.fail(?, ?, ?, ?)')
-            ->execute([$job['id'], $worker, $job['attempts'], $e->getMessage()]);
-    }
-}
-```
+Pick Docket if you want a small queue in your existing PostgreSQL that you can read in an afternoon, with a dashboard
+in the box and the same queue open to workers in PHP or other languages through plain SQL. Otherwise, pg-boss and
+Graphile Worker are the established choices for Node on PostgreSQL, BullMQ if you run Redis anyway, and River if you
+work in Go. In other ecosystems look at [Oban](https://github.com/oban-bg/oban) (Elixir),
+[Solid Queue](https://github.com/rails/solid_queue) (Ruby) or [pgmq](https://github.com/pgmq/pgmq) (a message queue as
+a PostgreSQL extension).
 
-Run `docket.rescue_expired()` periodically if no Node worker runs maintenance for the schema.
+<details>
+<summary>Sources</summary>
 
-### Dashboard
+- pg-boss: [README](https://github.com/timgit/pg-boss#readme), [jobs API](https://pgboss.io/api/jobs),
+  [job table](https://pgboss.io/sql/job-table), [proxy](https://pgboss.io/proxy),
+  [scheduling](https://pgboss.io/api/scheduling), [queues](https://pgboss.io/api/queues),
+  [dashboard](https://pgboss.io/dashboard), [Pro](https://pgboss.io/pro/)
+- Graphile Worker: [requirements](https://worker.graphile.org/docs/requirements),
+  [add_job in SQL](https://worker.graphile.org/docs/sql-add-job), [docs](https://worker.graphile.org/docs),
+  [cron](https://worker.graphile.org/docs/cron), [admin functions](https://worker.graphile.org/docs/admin-functions),
+  [Pro](https://worker.graphile.org/docs/pro)
+- BullMQ: [docs](https://docs.bullmq.io/), [PostgreSQL backend](https://docs.bullmq.io/guide/postgresql),
+  [retrying failing jobs](https://docs.bullmq.io/guide/retrying-failing-jobs),
+  [BullMQ Pro](https://docs.bullmq.io/bullmq-pro/introduction)
+- River: [README](https://github.com/riverqueue/river#readme), [docs](https://riverqueue.com/docs),
+  [inserting from SQL](https://riverqueue.com/docs/sql), [job retries](https://riverqueue.com/docs/job-retries),
+  [River UI](https://github.com/riverqueue/riverui), [Pro](https://riverqueue.com/pro)
+- Release versions from each project's GitHub releases.
 
-```bash
-docket dashboard
-```
+</details>
 
-or the `dashboard` service in [compose.yaml](compose.yaml). It shows job counts per queue and state, jobs finished in
-the last hour, a filterable job list, job details with every failed attempt and its stack trace, cron schedules and
-running workers. It can retry dead and cancelled jobs (one or all matching a filter), run a scheduled job now, cancel
-a waiting job, delete a finished job and enable or disable a schedule.
+## Project status
 
-The dashboard does not migrate the schema; it refuses to start when the schema version does not match. It can also be
-mounted in your own Fastify setup with `createDashboard({ docket, auth, readOnly, allowedHosts })`; `allowedHosts`
-then replaces the default list (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`).
+Docket is a personal project. I fix mainly what I use myself, but bug reports and questions in
+[issues](https://github.com/Tommasv/docket/issues) are welcome. Until 1.0, a new 0.x version may change the API, the
+SQL protocol or the schema; the [changelog](CHANGELOG.md) lists what changed.
 
-### Command line
+Docket is written with the help of AI and covered by tests that run against a real PostgreSQL, including several
+worker processes competing for the same jobs.
 
-```text
-docket migrate                    Create or upgrade the schema
-docket dashboard                  Start the dashboard (--host, --port)
-docket enqueue <task> [payload]   Add a job (--queue, --delay, --run-at, --priority, --max-attempts,
-                                  --backoff-base, --backoff-max, --timeout, --unique-key)
-docket stats                      Print job counts per queue
-```
+## Documentation
 
-### How it works
-
-- One `jobs` table with the states `available`, `running`, `completed`, `dead` and `cancelled`. A scheduled job or a
-  job waiting for its retry is `available` with `run_at` in the future; the dashboard shows those as *scheduled* and
-  *retrying*.
-- A worker claims jobs with `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`, sets a lease
-  (`now() + timeout`) and increments the attempt counter.
-- An insert or retry of a job that is ready fires `pg_notify('<schema>', '<queue>')`; workers listening on that
-  queue claim immediately. Notifications are only a shortcut: polling still finds everything.
-- Maintenance runs in one worker at a time (advisory lock): it moves jobs with expired leases back to the queue as a
-  failed attempt and deletes old finished jobs in batches.
-- Cron schedules are rows in `schedules`; the worker that locks a due row enqueues the job with a unique key derived
-  from the tick and moves `next_run_at` forward in the same transaction. Missed ticks are not replayed; only one job
-  is created when the schedule is late.
-- Migrations are numbered SQL files applied under an advisory lock, so starting several workers at once is safe.
-
-`NOTIFY` serializes commits under heavy write load. If that becomes a problem, call `docket.setNotifications(false)`
-and rely on polling.
-
-## Configuration
-
-The library takes its settings as options (see [Using the library](#using-the-library)). The command line and the
-dashboard read environment variables:
-
-| Environment variable | Default | Meaning |
-|---|---|---|
-| `DATABASE_URL` | – | PostgreSQL connection string (`postgres://user:password@host:5432/database`); without it the standard `PGHOST`, `PGUSER`, … variables apply |
-| `DOCKET_SCHEMA` | `docket` | Schema with the Docket tables and functions |
-| `DOCKET_LISTEN_HOST` | `0.0.0.0` in the image, `127.0.0.1` without Docker | Address the dashboard listens on |
-| `DOCKET_PORT` | `4600` | Port the dashboard listens on |
-| `DOCKET_ALLOWED_HOSTS` | – | Comma-separated host names (or `*.example.com` patterns) under which the dashboard may be opened, besides `localhost`, `*.localhost`, `127.0.0.1` and `[::1]` |
-| `DOCKET_DASHBOARD_USER`, `DOCKET_DASHBOARD_PASSWORD` | – | Enable HTTP Basic auth; the password needs at least 12 characters |
-| `DOCKET_DASHBOARD_READ_ONLY` | `0` | `1` or `true` disables all actions |
-| `DOCKET_DASHBOARD_PORT` (compose) | `4600` | Dashboard port published on `127.0.0.1` by `compose.yaml` |
-| `DOCKET_DB_PORT` (compose) | `54329` | PostgreSQL port published on `127.0.0.1` by `compose.yaml` |
-| `DOCKET_POSTGRES` (compose) | `17` | PostgreSQL major version of the compose database |
-
-A value that is not valid (a port that is not a number, a read-only flag other than `0`, `1`, `true` or `false`, a
-user without a password, a host name with a scheme or a port) stops the command with an error that names the
-variable instead of being ignored. `--host` and `--port` of `docket dashboard` override the variables.
-
-## Running on a server
-
-Run the dashboard next to your application with the published image (amd64 and arm64), with a password and the host
-name it is reached under:
-
-```bash
-docker run --rm -e DATABASE_URL='postgres://app:…@db.internal:5432/app' ghcr.io/tommasv/docket:0.1 docket migrate
-
-docker run -d --name docket --restart unless-stopped \
-    -e DATABASE_URL='postgres://app:…@db.internal:5432/app' \
-    -e DOCKET_DASHBOARD_USER=ops \
-    -e DOCKET_DASHBOARD_PASSWORD='a-long-random-password' \
-    -e DOCKET_ALLOWED_HOSTS=jobs.example.com \
-    -p 127.0.0.1:4600:4600 \
-    ghcr.io/tommasv/docket:0.1
-```
-
-- Put HTTPS in front of it (any reverse proxy that passes the `Host` header) and publish the port only on
-  `127.0.0.1` or a private network, so the password never travels in clear text.
-- Run the migrations once per deploy, with `docket migrate` as above or `await docket.migrate()` when your application
-  starts. Migrations take an advisory lock, so several processes starting at once are safe. The dashboard only checks
-  that the schema version matches.
-- `DOCKET_DASHBOARD_READ_ONLY=1` gives people who should only look a dashboard without actions.
-- The image runs as the unprivileged `node` user (uid 1000) and has a health check on `/api/health`. It stores
-  nothing itself; everything lives in PostgreSQL.
-- The dashboard needs to read and write the Docket schema, nothing else. Workers run in your application with the
-  library, not in this image.
-
-## Running without Docker
-
-Install the package with Node 24 (see [Using the library](#using-the-library)) and use the `docket` command it
-brings:
-
-```bash
-export DATABASE_URL=postgres://docket:docket@localhost:5432/docket
-npx docket migrate
-npx docket dashboard
-```
-
-Without Docker the dashboard listens on `127.0.0.1:4600` only. Set `DOCKET_LISTEN_HOST=0.0.0.0` to reach it from other
-machines, and then only with a password and `DOCKET_ALLOWED_HOSTS` (see [Running on a server](#running-on-a-server)).
-
-`docker build --target package --output type=local,dest=release .` builds the same `docket-0.1.0.tgz` from the
-source into `release/`.
-
-## Security
-
-- The compose file publishes every port on `127.0.0.1` only, and without Docker the dashboard listens on `127.0.0.1`.
-  Expose the dashboard to a network only with a password behind HTTPS.
-- Requests with an unknown `Host` (protection against DNS rebinding) or a foreign `Origin` are rejected, except
-  `/api/health`. Every action (`POST`, `DELETE`) needs the `X-Docket-Request: 1` header, which a page on another site
-  cannot send without a CORS preflight that the dashboard never allows.
-- The password is compared in constant time. There is no lockout after wrong passwords, so use a long random one or
-  let the reverse proxy limit requests.
-- Responses forbid framing (`X-Frame-Options: DENY`, `frame-ancestors 'none'`) and load scripts only from the
-  dashboard itself.
-- Everyone who can open the dashboard sees job payloads, results and error messages. Keep secrets out of payloads
-  and pass an id instead.
-- The schema name is checked against `[a-z_][a-z0-9_]*`, and every value goes to PostgreSQL as a query parameter.
-
-## Supported versions
-
-- PostgreSQL 15 or newer, tested with 15, 16, 17 and 18. No extension is needed.
-- Node.js 24 for the library and the command line.
-- The image runs on linux/amd64 and linux/arm64.
-
-## Alternatives
-
-Docket is a small project. Before you pick it, look at:
-
-- [pg-boss](https://github.com/timgit/pg-boss): the mature PostgreSQL queue for Node, with many more features and an
-  official dashboard.
-- [Graphile Worker](https://github.com/graphile/worker): very fast, jobs can be added from SQL and triggers.
-- [River](https://riverqueue.com) (Go), [Oban](https://github.com/oban-bg/oban) (Elixir) and
-  [Solid Queue](https://github.com/rails/solid_queue) (Ruby) if you work in those languages.
-- [pgmq](https://github.com/pgmq/pgmq): a message queue as a PostgreSQL extension.
-
-Docket aims to be small enough to read in an afternoon and to treat the SQL protocol as a first-class API.
+- [Using the library](docs/library.md): enqueueing, transactions, workers, all options
+- [SQL protocol](docs/sql-protocol.md): every function, and a worker in PHP
+- [Dashboard and command line](docs/dashboard.md)
+- [Configuration](docs/configuration.md): environment variables
+- [Running on a server](docs/deployment.md): the Docker image, running without Docker, security, supported versions
+- [How it works](docs/how-it-works.md): claiming, notifications, leases, schedules, migrations
 
 ## Development
 
@@ -425,6 +286,19 @@ starts the Vite dev server for the dashboard on port 5173; it proxies `/api` to 
 
 Stack: TypeScript, Node 24, pg, Fastify, cron-parser; Vue 3 and Vite for the dashboard.
 
+## Related tools
+
+Other small tools for local development by the same author:
+
+- [Hayloft](https://github.com/Tommasv/hayloft): S3-compatible object storage for local development and tests, with a
+  file browser and a live request log.
+- [Postroom](https://github.com/Tommasv/postroom): a local inbox for development: catches email, SMS and push, and
+  checks how each email renders in Outlook, Gmail and Apple Mail. A MailHog alternative.
+- [Strata](https://github.com/Tommasv/strata): a local database studio with one-click database states and a rule-based
+  query advisor.
+- [Source Cascade](https://github.com/Tommasv/source-cascade): query several unreliable sources in order, fall back on
+  outages and keep the provenance of every answer.
+
 ## License
 
-MIT
+[MIT](LICENSE)
