@@ -195,9 +195,9 @@ documentation as of December 2026 (sources below the table); corrections are wel
 
 | | Docket | [pg-boss](https://github.com/timgit/pg-boss) | [Graphile Worker](https://github.com/graphile/worker) | [BullMQ](https://github.com/taskforcesh/bullmq) | [River](https://github.com/riverqueue/river) |
 |---|---|---|---|---|---|
-| Storage | PostgreSQL 15+ | PostgreSQL 13+ | PostgreSQL 12+ | Redis 6.2+ (or Valkey, Dragonfly); PostgreSQL 13+ as an optional backend | PostgreSQL (SQLite experimental) |
+| Storage | PostgreSQL 15+ | PostgreSQL 13+ | PostgreSQL 12+ | Redis 6.2+; PostgreSQL 13+ optional | PostgreSQL |
 | PostgreSQL extension needed | No | No | No | Not mentioned | Not mentioned |
-| Library | Node 24 (TypeScript) | Node 22.12+ or Bun | Node 22.18+ | Node; SDKs for Python, Elixir, .NET, Go, Rust and PHP (producer only) | Go; also Java, JS/TS, Ruby, Rust, and Python (insert only) |
+| Library | Node 24 | Node 22.12+ or Bun | Node 22.18+ | Node; SDKs for Python, Elixir, .NET, Go, Rust, PHP (producer only) | Go; also Java, JS, Ruby, Rust; Python insert only |
 | Enqueue in your own transaction | Yes | Yes (`db` option) | Yes (`add_job()` in your transaction) | Not documented | Yes (`InsertTx`) |
 | Enqueue from plain SQL | Yes, `docket.enqueue()` | Yes, `INSERT` into its job table | Yes, `graphile_worker.add_job()`, also from triggers | No | Yes, `INSERT` into `river_job` |
 | Process jobs from another language | Yes, documented SQL functions (`claim`, `complete`, `fail`) | HTTP proxy (`@pg-boss/proxy`); no documented SQL for fetching | No, tasks run in Node | Native SDKs | Official clients in several languages; no documented SQL for working jobs |
